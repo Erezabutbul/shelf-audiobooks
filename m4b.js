@@ -46,6 +46,7 @@ export async function readM4B(file) {
       if (!data) continue;
       const body = buf.slice(data.at + 16, data.at + data.size);
       if (b.type === '©nam') out.title = utf8.decode(body);
+      else if (b.type === '©alb') out.album = utf8.decode(body);
       else if (b.type === '©ART') out.author = utf8.decode(body);
       else if (b.type === 'covr') out.coverBlob = new Blob([body], { type: body[0] === 0x89 ? 'image/png' : 'image/jpeg' });
     }

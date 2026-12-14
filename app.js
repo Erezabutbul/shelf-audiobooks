@@ -10,7 +10,7 @@ const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const BACK = 15, FWD = 30;
 
 let books = [];          // library records
-let cur = null;          // { book, passages, pages, url }
+let cur = null;          // { book, passages, pages, urls, part }
 let notes = [];          // notes of the open book
 let nowIdx = -1, shownPage = -1, following = true, chIdx = -1, scrubbing = false, lastTouch = 0, lastSave = 0;
 
@@ -139,7 +139,7 @@ function updateMini() {
   if (!show) return;
   $('#miniCover').src = cur.book.cover || 'icons/icon-192.png';
   $('#miniTitle').textContent = cur.book.title;
-  $('#miniSub').textContent = chapterAt(cur.book, audio.currentTime)?.title || '';
+  $('#miniSub').textContent = chapterAt(cur.book, pos())?.title || '';
   $('#miniPlay use').setAttribute('href', audio.paused ? '#i-play' : '#i-pause');
 }
 $('#mini').onclick = e => { if (e.target.closest('#miniPlay')) { toggle(); return; } openBook(cur.book.id); };
@@ -161,7 +161,11 @@ async function importFiles(files) {
   }
   await S.persist();
   let added = 0, lastId = null;
-  for (const f of audios) {
+  if (audios.length > 1) {                               // several audio files picked together are one book
+    const t = texts.length === 1 ? texts.pop() : null;
+    try { lastId = await addParts(audios, t?.j); added++; }
+    catch (err) { console.error(err); busy(null); toast(`Couldn't add these files: ${err.message}`, 4500); }
+  } else for (const f of audios) {
     const t = texts.find(x => x.base === base(f.name)) || (audios.length === 1 && texts.length === 1 ? texts[0] : null);
     if (t) texts.splice(texts.indexOf(t), 1);
     try { lastId = await addBook(f, t?.j); added++; }
@@ -217,6 +221,58 @@ async function addBook(file, text) {
   await S.put('books', book);
   return id;
 }
+// Several audio files picked in one go become one book: sorted by name, one chapter per file.
+// Each file is kept as its own part; the player strings them together on one timeline.
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+function commonTitle(names) {
+  let p = names[0];
+  for (const n of names) while (p && !n.toLowerCase().startsWith(p.toLowerCase())) p = p.slice(0, -1);
+  // "My Book - Chapter 0" -> "My Book"
+  p = p.replace(/[\s\-_.,:#(\[]*(?:\b(?:chapter|part|book|ch|pt|track|disc|cd|vol|volume)[\s\-_.#]*)?\d*$/i, '').trim();
+  return p.length >= 3 ? p : '';
+}
+async function addParts(files, text) {
+  files = [...files].sort(byName);
+  const names = files.map(f => base(f.name));
+  const id = 'b' + hash(files.map(f => f.name + f.size).join('|'));
+  const old = await S.get('books', id);
+  const book = old || { id, title: '', author: '', added: Date.now(), pos: 0, rate: 1 };
+  if (cur?.book.id === id) closeBook();
+  const total = files.reduce((n, f) => n + f.size, 0) || 1;
+  const parts = [], chapters = [];
+  let start = 0, done = 0, album = '', author = '', coverBlob = null;
+  try {
+    for (const [i, f] of files.entries()) {
+      const pid = `${id}.p${i}`, ext = (f.name.split('.').pop() || '').toLowerCase();
+      const label = `Copying file ${i + 1} of ${files.length} to the app…`;
+      busy(label, done / total);
+      parts.push({ id: pid, ext, name: names[i], start, dur: 0 });
+      await S.saveAudio(pid, f, fr => busy(label, (done + fr * f.size) / total));
+      done += f.size;
+      const m = /^(m4b|m4a|mp4)$/.test(ext) ? await readM4B(f) : { chapters: [] };
+      const stored = await S.getAudio(pid);
+      const dur = await durationOf(stored.slice(0, stored.size, audioType(ext, stored)));
+      if (!dur) throw new Error(`can't read ${f.name}`);
+      parts[i].dur = dur;
+      album ||= m.album || ''; author ||= m.author || ''; coverBlob ||= m.coverBlob || null;
+      if (m.chapters.length > 1) for (const c of m.chapters) chapters.push({ title: c.title, start: start + c.start });
+      else chapters.push({ title: names[i], start });
+      start += dur;
+    }
+  } catch (e) {
+    for (const p of parts) await S.removeAudio(p.id);
+    throw e;
+  }
+  busy('Reading chapters…', 1);
+  if (!old) { book.title = album || commonTitle(names) || names[0]; book.author = author; }
+  if (coverBlob && !book.cover) book.cover = await shrinkCover(coverBlob);
+  Object.assign(book, { parts, chapters, size: total });
+  if (text) await attachText(book, text);
+  book.duration = start;
+  book.pos = Math.min(book.pos || 0, start);
+  await S.put('books', book);
+  return id;
+}
 function durationOf(blob) {
   return new Promise(ok => {
     const a = new Audio(), u = URL.createObjectURL(blob);
@@ -251,6 +307,22 @@ function chapterIndex(book, t) {
 const chapterAt = (book, t) => book.chapters?.[chapterIndex(book, t)];
 const chapterEnd = (book, i) => book.chapters[i + 1]?.start ?? book.chapters[i].end ?? book.duration;
 
+// A book made of several files: where on the whole-book timeline each one sits.
+function partAt(book, t) {
+  const p = book.parts; let i = 0;
+  if (!p) return 0;
+  while (i + 1 < p.length && p[i + 1].start <= t) i++;
+  return i;
+}
+const partStart = () => cur?.book.parts?.[cur.part].start || 0;
+const pos = () => cur ? partStart() + (pendingSeek ?? audio.currentTime) : 0;   // position in the whole book
+function setPart(i, local = 0) {
+  cur.part = i;
+  audio.src = cur.urls[i]; audio.load();
+  audio.defaultPlaybackRate = audio.playbackRate = cur.book.rate || 1;       // load() resets the speed
+  pendingSeek = local > 0.05 ? local : null;
+}
+
 function idxAt(t) {
   const p = cur.passages; let lo = 0, hi = p.length - 1, ans = 0;
   if (!p.length) return -1;
@@ -274,23 +346,22 @@ function buildPages(ps) {
 async function openBook(id, autoplay = false) {
   if (cur?.book.id === id) { showPlayer(); if (autoplay && audio.paused) play(); return; }
   const book = await S.get('books', id);
-  const file = await S.getAudio(id);
-  if (!file) { toast('The audio for this book is missing. Add it again.', 3500); return; }
+  const files = await Promise.all((book.parts ? book.parts.map(p => p.id) : [id]).map(x => S.getAudio(x)));
+  if (files.some(f => !f)) { toast('The audio for this book is missing. Add it again.', 3500); return; }
   closeBook();
   const passages = book.hasText ? (await S.get('texts', id))?.passages || [] : [];
   // Safari decides if it can play a blob from its MIME type; .m4b files often arrive untyped or as audio/x-m4b.
   // slice() relabels without copying the data.
-  cur = { book, passages, pages: buildPages(passages), url: URL.createObjectURL(file.slice(0, file.size, audioType(book.ext, file))) };
+  const urls = files.map((f, i) => URL.createObjectURL(f.slice(0, f.size, audioType(book.parts ? book.parts[i].ext : book.ext, f))));
+  cur = { book, passages, pages: buildPages(passages), urls, part: 0 };
   notes = (await S.notesOf(id)).sort((a, b) => a.t - b.t);
   nowIdx = shownPage = chIdx = -1; following = true;
-  audio.src = cur.url;
-  audio.playbackRate = book.rate || 1;
-  audio.load();
+  const at = Math.min(book.pos || 0, Math.max(0, (book.duration || 1) - 1)), pi = partAt(book, at);
+  setPart(pi, at - (book.parts?.[pi].start || 0));
   // iPhones may not load anything before the first tap on play: don't wait for ever
   await new Promise(ok => { audio.onloadedmetadata = ok; audio.onerror = ok; setTimeout(ok, 3000); });
   audio.onerror = () => toast(`Can't play this file on this phone (error ${audio.error?.code ?? '?'})`, 5000);
-  if (!book.duration && isFinite(audio.duration)) book.duration = audio.duration;
-  pendingSeek = Math.min(book.pos || 0, Math.max(0, (book.duration || 1) - 1));
+  if (!book.parts && !book.duration && isFinite(audio.duration)) book.duration = audio.duration;
   applyPendingSeek();
   book.last = Date.now(); S.put('books', book);
   await applyTheme(book);
@@ -301,7 +372,7 @@ async function openBook(id, autoplay = false) {
 function closeBook() {
   if (!cur) return;
   savePos(true); audio.pause(); audio.removeAttribute('src'); audio.load();
-  URL.revokeObjectURL(cur.url); cur = null;
+  cur.urls.forEach(u => URL.revokeObjectURL(u)); cur = null; pendingSeek = null;
 }
 
 /* ---------------- screens + back button ---------------- */
@@ -345,7 +416,7 @@ $('#chapterList').onclick = e => { const li = e.target.closest('[data-ch]'); if 
 
 function onTime(force = false) {
   if (!cur) return;
-  const b = cur.book, t = audio.currentTime;
+  const b = cur.book, t = pos();
   const ci = chapterIndex(b, t);
   if (ci !== chIdx || force) {
     chIdx = ci;
@@ -383,12 +454,16 @@ audio.onplay = audio.onpause = () => {
   if (navigator.mediaSession) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
   if (audio.paused) savePos(true);
 };
-audio.onended = () => savePos(true);
+audio.onended = () => {
+  const n = cur?.book.parts?.length || 0;
+  if (cur && cur.part + 1 < n) { setPart(cur.part + 1); play(); onTime(true); return; }   // on to the next file
+  savePos(true);
+};
 
 function savePos(now = false) {
   if (!cur) return;
   lastSave = Date.now();
-  cur.book.pos = audio.currentTime; cur.book.last = Date.now();
+  cur.book.pos = pos(); cur.book.last = Date.now();
   S.put('books', cur.book);
 }
 addEventListener('visibilitychange', () => { if (document.hidden) savePos(true); });
@@ -402,25 +477,30 @@ async function play() {
 let pendingSeek = null;
 function applyPendingSeek() {
   if (pendingSeek == null || audio.readyState < 1) return;
-  try { audio.currentTime = pendingSeek; pendingSeek = null; onTime(true); } catch {}
+  try { const t = pendingSeek; audio.currentTime = t; pendingSeek = null; onTime(true); } catch {}
 }
 audio.addEventListener('loadedmetadata', applyPendingSeek);
 audio.addEventListener('canplay', applyPendingSeek);
 function toggle() { audio.paused ? play() : audio.pause(); }
-function seek(t) {
-  const to = Math.max(0, Math.min(t, (cur?.book.duration || audio.duration || 0) - 0.2));
-  if (audio.readyState < 1) { pendingSeek = to; return; }
-  audio.currentTime = Math.max(0, Math.min(t, (cur?.book.duration || audio.duration || 0) - 0.2)); onTime(); }
+function seek(t) {   // t is a time in the whole book
+  if (!cur) return;
+  const b = cur.book, to = Math.max(0, Math.min(t, (b.duration || audio.duration || 0) - 0.2));
+  const pi = partAt(b, to), local = to - (b.parts?.[pi].start || 0);
+  if (pi !== cur.part) { const was = !audio.paused; setPart(pi, local); if (was) play(); onTime(true); return; }
+  if (audio.readyState < 1) pendingSeek = local;
+  else { pendingSeek = null; audio.currentTime = local; }
+  onTime();
+}
 function jumpChapter(d) {
-  const b = cur.book, ci = chapterIndex(b, audio.currentTime);
+  const b = cur.book, ci = chapterIndex(b, pos());
   // "previous" restarts the chapter first if we're more than 3 s into it
-  const target = d < 0 && audio.currentTime - b.chapters[ci].start > 3 ? ci : ci + d;
+  const target = d < 0 && pos() - b.chapters[ci].start > 3 ? ci : ci + d;
   if (target < 0 || target >= b.chapters.length) return;
   following = true; seek(b.chapters[target].start + 0.01);
 }
 $('#playBtn').onclick = toggle;
-$('#back15').onclick = () => { following = true; seek(audio.currentTime - BACK); };
-$('#fwd30').onclick = () => { following = true; seek(audio.currentTime + FWD); };
+$('#back15').onclick = () => { following = true; seek(pos() - BACK); };
+$('#fwd30').onclick = () => { following = true; seek(pos() + FWD); };
 $('#prevCh').onclick = () => jumpChapter(-1);
 $('#nextCh').onclick = () => jumpChapter(1);
 
@@ -552,7 +632,7 @@ $('#speedBtn').onclick = () => {
 
 /* ---------------- notes ---------------- */
 function here() {
-  const t = audio.currentTime, i = cur.passages.length ? idxAt(t) : -1, ci = chapterIndex(cur.book, t);
+  const t = pos(), i = cur.passages.length ? idxAt(t) : -1, ci = chapterIndex(cur.book, t);
   return { t, pi: i, ch: ci, chapter: cur.book.chapters[ci]?.title || '', page: i >= 0 ? cur.passages[i].page + 1 : null, quote: i >= 0 ? cur.passages[i].text : '' };
 }
 const where = n => `${n.chapter}${n.page ? ` · p. ${n.page}` : ''}`;
@@ -741,6 +821,7 @@ $('#menuBtn').onclick = () => {
   const { el, close } = sheet(`<h3>${esc(b.title)}</h3><p class="sub">${esc(b.author || '')}${b.author ? '<br>' : ''}${left(b.duration)} · ${b.chapters.length} chapters${cur.passages.length ? ` · ${cur.pages.length} pages` : ''}</p>
     <div class="menu">
       <button data-a="export"><svg><use href="#i-share"/></svg>Export notes</button>
+      <button data-a="rename"><svg><use href="#i-pen"/></svg>Rename</button>
       ${b.hasText ? '' : `<button data-a="text"><svg><use href="#i-book"/></svg>Add read-along text (.json)</button>`}
       <button data-a="remove" class="danger"><svg><use href="#i-trash"/></svg>Remove from this phone</button>
     </div>`);
@@ -749,13 +830,25 @@ $('#menuBtn').onclick = () => {
     close();
     if (a === 'export') exportNotes();
     if (a === 'text') pick();
+    if (a === 'rename') {
+      const r = sheet(`<h3>Rename</h3><textarea rows="2" style="min-height:0">${esc(b.title)}</textarea>
+        <div class="row"><button class="pill" data-a="cancel">Cancel</button><button class="pill primary" data-a="save">Save</button></div>`);
+      const ta = r.el.querySelector('textarea'); setTimeout(() => ta.focus(), 320);
+      r.el.onclick = ev => {
+        const x = ev.target.closest('[data-a]')?.dataset.a; if (!x) return;
+        const v = ta.value.replace(/\s+/g, ' ').trim();
+        if (x === 'save' && v) { b.title = v; S.put('books', b); $('#plBook').textContent = v; setMediaSession(); }
+        r.close();
+      };
+    }
     if (a === 'remove') {
       const n = notes.length;
       const ok = await confirmSheet(`Remove “${b.title}”?`,
         `The audio is deleted from the app${n ? `,<br>and so are its <b>${n} note${n > 1 ? 's' : ''}</b>.<br>Export them first if you want to keep them.` : '.'}<br>The file you copied to the phone stays where it is.`, 'Remove');
       if (!ok) return;
       const id = b.id; closeBook();
-      await S.removeAudio(id); await S.del('texts', id).catch(() => {}); await S.del('books', id);
+      for (const x of b.parts ? b.parts.map(p => p.id) : [id]) await S.removeAudio(x);
+      await S.del('texts', id).catch(() => {}); await S.del('books', id);
       for (const x of await S.notesOf(id)) await S.del('notes', x.id);
       history.state?.player ? history.back() : showLibrary();
       toast('Book removed');
@@ -766,7 +859,7 @@ $('#menuBtn').onclick = () => {
 /* ---------------- lock screen / headphones ---------------- */
 function setMediaSession() {
   if (!('mediaSession' in navigator) || !cur) return;
-  const b = cur.book, c = chapterAt(b, audio.currentTime);
+  const b = cur.book, c = chapterAt(b, pos());
   navigator.mediaSession.metadata = new MediaMetadata({
     title: c?.title || b.title, artist: b.author || '', album: b.title,
     artwork: b.cover ? [{ src: b.cover, sizes: '480x720', type: 'image/jpeg' }] : [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
@@ -775,8 +868,8 @@ function setMediaSession() {
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession, h = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
   h('play', play); h('pause', () => audio.pause());
-  h('seekbackward', d => seek(audio.currentTime - (d.seekOffset || BACK)));
-  h('seekforward', d => seek(audio.currentTime + (d.seekOffset || FWD)));
+  h('seekbackward', d => seek(pos() - (d.seekOffset || BACK)));
+  h('seekforward', d => seek(pos() + (d.seekOffset || FWD)));
   h('previoustrack', () => jumpChapter(-1)); h('nexttrack', () => jumpChapter(1));
   h('seekto', d => seek(d.seekTime));
 }
