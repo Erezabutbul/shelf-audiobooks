@@ -1,5 +1,5 @@
 // Keeps the app itself available offline. Books and notes never pass through here.
-const V = 'shelf-v3';
+const V = 'shelf-v4';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'store.js', 'zip.js', 'm4b.js', 'manifest.webmanifest',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))); self.skipWaiting(); });
